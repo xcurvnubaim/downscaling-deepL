@@ -174,6 +174,23 @@ PYTHONPATH=src python -m truss_downscaling.cli infer \
   --config configs/inference.ssp-to-era5-conservative-pr.yaml
 ```
 
+## 5a. L2 loss variant
+
+`configs/era5-to-era5-conservative-pr-l2.yaml` is a separate one-factor ablation:
+it keeps the conservative-`pr` regridding, split, seed, architecture and schedule,
+but selects `training.loss: l2`. The loss is computed in the preprocessed target
+space, so precipitation is L2 on `log1p(pr)`, not raw mm/day.
+
+```bash
+PYTHONPATH=src python -m truss_downscaling.cli run \
+  --config configs/era5-to-era5-conservative-pr-l2.yaml \
+  --force --restart
+```
+
+The original `configs/era5-to-era5-conservative-pr.yaml` remains unchanged and
+continues to use `GlobalSSIML1(alpha=0.84)`. Do not compare the two runs without
+naming the loss difference.
+
 ## 6. Comparison contract
 
 Score this run and the M6 bilinear baseline on the same harness, same mask, same
