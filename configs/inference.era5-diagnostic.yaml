@@ -1,0 +1,34 @@
+run:
+  id: era5-diagnostic
+  output_root: runs
+scenario:
+  mode: inference
+  # These two fields ONLY control the output filename and manifest. They are
+  # not read from the input file. Leaving them as ssp245/r1i1p1f2 is exactly how
+  # a previous ERA5 run ended up written as ssp245_r1i1p1f2.nc.
+  climate_scenario: era5
+  member: era5grid
+data:
+  # ERA5 already remapped onto the SSP 36x27 driver grid (coarse input).
+  gcm_file: /data/ERA5_daily_tasmax_hurs_pr_heatindex_sspgrid_036x27_SEA_2015_2025.nc
+  # Native ERA5 181x201: supplies the target grid only.
+  target_grid_file: /data/ERA5_daily_tasmax_hurs_pr_heatindex_native_025deg_SEA_2015_2025.nc
+  # WARNING: this is the UKESM1 -> ERA5 checkpoint, not an ERA5 -> ERA5 one.
+  # Output is an out-of-distribution response, not a reconstruction ceiling.
+  checkpoint: ../runs/dev-r1-baseline/training/best.pt
+  input_channels: [tasmax_gcm, hurs_gcm, pr_gcm]
+  target_channels: [tasmax_era5, hurs_era5, pr_era5]
+model:
+  class_path: truss_downscaling.models.residual_unet.ResidualUNet
+  parameters:
+    in_channels: 3
+    out_channels: 3
+    depth: 4
+    base_width: 64
+inference:
+  device: auto
+  batch_size: 4
+  time_chunk_size: 32
+  cpu_workers: 1
+  preload_source: true
+  prefetch_chunks: 3

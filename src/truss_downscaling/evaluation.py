@@ -203,6 +203,9 @@ def run_evaluate(config: Config, force: bool = False) -> Path:
     validate_norm_stats(norm)
     _raw_model(model).load_state_dict(checkpoint["model_state"])
     model.eval()
+    before_grid = getattr(_raw_model(model), "sample_grid", None)
+    if before_grid is not None:
+        before_grid = before_grid.cpu()
 
     batch_size = _batch_size(config, device)
     loader = _loader(
@@ -250,6 +253,28 @@ def run_evaluate(config: Config, force: bool = False) -> Path:
                 ssim_total[channel] += _global_ssim(predictions[:, channel], target_values[:, channel]).sum()
 
             inputs_physical = to_physical_inputs(input_values, norm)
+            if inputs_physical.shape[-2:] != target_values.shape[-2:]:
+                # A coarse-input model keeps the 36x27 driver, so the before
+                # baseline must be expanded here. When the model exposes its
+                # fixed sampler, reuse it so before is exactly the base the
+                # model starts from; otherwise fall back to bilinear.
+                before = torch.from_numpy(inputs_physical)
+                if before_grid is not None:
+                    grid = before_grid.expand(before.shape[0], -1, -1, -1)
+                    inputs_physical = torch.nn.functional.grid_sample(
+                        before,
+                        grid,
+                        mode="bilinear",
+                        padding_mode="border",
+                        align_corners=True,
+                    ).numpy()
+                else:
+                    inputs_physical = torch.nn.functional.interpolate(
+                        before,
+                        size=target_values.shape[-2:],
+                        mode="bilinear",
+                        align_corners=False,
+                    ).numpy()
             predictions_physical = to_physical_targets(predictions, norm)
             targets_physical = to_physical_targets(target_values, norm)
             physical_difference = predictions_physical - targets_physical

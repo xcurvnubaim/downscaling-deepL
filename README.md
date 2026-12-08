@@ -250,6 +250,17 @@ The resolved methods are written to `metadata.json` and to
 at preprocessing time, so a checkpoint is always served with the interpolation
 it was trained on; artifacts that record nothing mean bilinear everywhere.
 
+### Coarse-input models
+
+`LearnedUpsampleUNet` keeps the raw `36 x 27` driver and performs the
+coarse-to-fine mapping inside the model. Set `preprocessing.regrid: none` to
+skip xESMF entirely; preprocessing then records `regridding: none`,
+`input_grid`, and `target_grid`, and training, evaluation, and inference all
+support different input/target spatial shapes. See
+[`docs/learned-upsample.md`](docs/learned-upsample.md) for the design and
+[`configs/learned-upsample.experimental.yaml`](configs/learned-upsample.experimental.yaml)
+for the frozen P3 experiment.
+
 
 ## Stage artifacts
 
@@ -287,6 +298,19 @@ the current checkpoint format and must be regenerated with `--force` and
 `--restart`.
 
 ## Notebook experiments
+
+### Full-pipeline driver notebook
+
+[`notebook/full_pipeline.ipynb`](notebook/full_pipeline.ipynb) drives the staged
+CLI pipeline end to end — preprocess, train, evaluate, infer — through the
+installed package, then inspects each stage's artifacts (splits, normalization,
+history, metrics, output NetCDF, manifests). It has a synthetic smoke mode with
+the exact `36 × 27` → `181 × 201` grid shapes for a fast mechanics check, and a
+real mode that points at your NetCDFs and a versioned config. It is a driver
+and inspection layer only: the stage code is the same package code the CLI
+runs, and no pipeline logic is re-implemented.
+
+### Historical IFS/ERA5 notebooks
 
 The repository history also contains four Jupyter notebooks for an earlier
 IFS/ERA5 downscaling experiment. These notebooks use four channels and a 6×

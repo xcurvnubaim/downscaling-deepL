@@ -1,0 +1,64 @@
+# EXPERIMENTAL - NOT AN APPROVED CONTRACT
+#
+# P3 of [[Model Preprocessing Change - Plan]]: the coarse 36x27 driver is kept
+# unchanged by preprocessing and mapped to 181x201 inside the network. With
+# preprocessing.regrid: none the preprocessing stage needs no xESMF, and the
+# model owns the coarse->fine mapping.
+#
+# This config uses the ERA5-on-the-SSP-grid driver as a fast reconstruction
+# check. Point data.gcm_file at the UKESM1 SSP file to run the canonical
+# UKESM1 -> ERA5 direction; the model parameters do not change.
+run:
+  id: learned-upsample-era5
+  output_root: runs
+  seed: 42
+scenario:
+  mode: development
+  climate_scenario: era5
+  member: era5grid
+data:
+  gcm_file: /data/ERA5_daily_tasmax_hurs_pr_heatindex_sspgrid_036x27_SEA_2015_2025.nc
+  era5_file: /data/ERA5_daily_tasmax_hurs_pr_heatindex_native_025deg_SEA_2015_2025.nc
+  input_channels: [tasmax_gcm, hurs_gcm, pr_gcm]
+  target_channels: [tasmax_era5, hurs_era5, pr_era5]
+periods:
+  train: [2015-01-01, 2022-12-31]
+  validation: [2023-01-01, 2023-12-31]
+  test: [2024-01-01, 2025-12-31]
+preprocessing:
+  precipitation_transform: log1p
+  regrid: none
+model:
+  class_path: truss_downscaling.models.learned_upsample.LearnedUpsampleUNet
+  parameters:
+    in_channels: 3
+    out_channels: 3
+    depth: 4
+    base_width: 64
+    coarse_size: [36, 27]
+    fine_size: [181, 201]
+    coarse_lat: [-14.375, 29.375]
+    coarse_lon: [90.9375, 139.6875]
+    fine_lat: [-15.0, 30.0]
+    fine_lon: [90.0, 140.0]
+training:
+  epochs: 100
+  batch_size_per_device: 16
+  num_workers: 2
+  multi_gpu: true
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  ssim_alpha: 0.84
+  device: auto
+tracking:
+  enabled: false
+  project: truss-downscaling
+  run_name: learned-upsample-era5
+  log_every_n_steps: 10
+  artifacts:
+    enabled: true
+    type: model
+    aliases: [latest, best]
+evaluation:
+  generate_plots: true
+  map_channel: tasmax_era5

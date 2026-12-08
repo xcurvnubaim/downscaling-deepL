@@ -84,12 +84,19 @@ def _predict_in_batches(
 ) -> np.ndarray:
     if batch_size < 1:
         raise ValueError("inference.batch_size must be at least 1")
-    prediction = np.empty(inputs.shape, dtype="float32")
+    prediction: np.ndarray | None = None
     with torch.inference_mode():
         for start in range(0, len(inputs), batch_size):
             stop = min(start + batch_size, len(inputs))
             batch = torch.from_numpy(inputs[start:stop]).to(device)
-            prediction[start:stop] = model(batch).cpu().numpy()
+            output = model(batch).cpu().numpy()
+            if prediction is None:
+                # A coarse-input model changes the spatial shape, so the output
+                # buffer cannot be derived from inputs.shape.
+                prediction = np.empty((len(inputs), *output.shape[1:]), dtype="float32")
+            prediction[start:stop] = output
+    if prediction is None:
+        raise ValueError("inference received no samples")
     return prediction
 
 
@@ -251,6 +258,72 @@ class _ProgressBar:
             self.gpu_handle = None
 
 
+def _coordinate_name(dataset: xr.Dataset, candidates: tuple[str, ...]) -> str:
+    for name in candidates:
+        if name in dataset.coords:
+            return name
+    raise ValueError(f"could not find coordinate among {candidates}")
+
+
+def _standardize_input_chunk(
+    chunk: np.ndarray,
+    norm: dict,
+    fill_values: np.ndarray,
+    means: np.ndarray,
+    stds: np.ndarray,
+) -> np.ndarray:
+    for index in range(chunk.shape[1]):
+        np.nan_to_num(chunk[:, index], nan=float(fill_values[index]), copy=False)
+    if norm.get("log1p_input_applied"):
+        pr_index = int(norm["pr_index"])
+        chunk[:, pr_index] = np.log1p(np.maximum(chunk[:, pr_index], 0))
+    chunk -= means
+    chunk /= stds
+    return chunk
+
+
+def _create_output_variables(
+    result,
+    config: Config,
+    time_name: str,
+    target_lat: str,
+    target_lon: str,
+    target_grid: xr.Dataset,
+    time_chunk_size: int,
+    time_length: int,
+) -> dict:
+    return {
+        channel.removesuffix("_era5"): result.createVariable(
+            channel.removesuffix("_era5"),
+            "f4",
+            (time_name, target_lat, target_lon),
+            zlib=True,
+            complevel=4,
+            chunksizes=(
+                min(time_chunk_size, time_length),
+                target_grid.sizes[target_lat],
+                target_grid.sizes[target_lon],
+            ),
+        )
+        for channel in config.data["target_channels"]
+    }
+
+
+def _write_physical_prediction(
+    prediction: np.ndarray,
+    output_variables: dict,
+    config: Config,
+    time_slice: slice,
+) -> None:
+    for index, channel in enumerate(config.data["target_channels"]):
+        variable = channel.removesuffix("_era5")
+        if variable == "hurs":
+            prediction[:, index] = np.clip(prediction[:, index], 0, 100)
+        elif variable == "pr":
+            prediction[:, index] = np.maximum(prediction[:, index], 0)
+        output_variables[variable][time_slice, :, :] = prediction[:, index]
+
+
 def run_infer(config: Config, force: bool = False, progress: bool = False) -> Path:
     checkpoint_path = _path(config, "checkpoint")
     source_path = _path(config, "gcm_file")
@@ -278,28 +351,29 @@ def run_infer(config: Config, force: bool = False, progress: bool = False) -> Pa
             raise ValueError("checkpoint must contain norm_stats or have sibling preprocessing normalization.json")
         norm = json.loads(norm_path.read_text(encoding="utf-8"))
     validate_norm_stats(norm)
+    coarse_input = str(norm.get("regridding", "xesmf_bilinear")) == "none"
+    # Serve each variable with the method recorded at preprocessing time. Old
+    # artifacts record nothing, which means the historical bilinear default.
+    methods = dict(norm.get("regrid_methods") or {})
 
-    try:
-        import xesmf as xe
-    except ImportError as error:
-        raise RuntimeError(
-            "inference requires xESMF regridding; install the data extra"
-        ) from error
+    if not coarse_input:
+        try:
+            import xesmf as xe  # noqa: F401  (imported for the worker initializer)
+        except ImportError as error:
+            raise RuntimeError(
+                "inference requires xESMF regridding; install the data extra "
+                "or use a model configured with preprocessing.regrid: none"
+            ) from error
 
     with xr.open_dataset(source_path) as ds, xr.open_dataset(target_grid_path) as target_grid:
-        time_name = "time" if "time" in ds.coords else "date"
-        target_lat = "lat" if "lat" in target_grid.coords else "latitude"
-        target_lon = "lon" if "lon" in target_grid.coords else "longitude"
+        time_name = _coordinate_name(ds, ("time", "date"))
+        source_lat = _coordinate_name(ds, ("lat", "latitude"))
+        source_lon = _coordinate_name(ds, ("lon", "longitude"))
+        target_lat = _coordinate_name(target_grid, ("lat", "latitude"))
+        target_lon = _coordinate_name(target_grid, ("lon", "longitude"))
         time_chunk_size = int(config.inference.get("time_chunk_size", 32))
-        chunks = list(_time_chunks(ds.sizes[time_name], time_chunk_size))
         batch_size = int(config.inference.get("batch_size", 1))
-        cpu_workers = _cpu_workers(config)
-        prefetch_chunks = _prefetch_chunks(config)
-        preload_source = bool(config.inference.get("preload_source", True))
         fill_values = np.asarray(norm.get("edge_fill_values", norm["X_mean"]), dtype="float32")
-        # Serve with the interpolation the checkpoint was trained on. Old artifacts
-        # record nothing, which means the historical default: bilinear everywhere.
-        methods = dict(norm.get("regrid_methods") or {})
         if norm.get("log1p_input_applied"):
             # edge_fill_values are stored in log1p space (preprocessing computes
             # them from the transformed training data). This fill happens before
@@ -323,102 +397,115 @@ def run_infer(config: Config, force: bool = False, progress: bool = False) -> Pa
 
         from netCDF4 import Dataset
 
-        pool = ProcessPoolExecutor(
-            max_workers=cpu_workers,
-            mp_context=get_context("spawn"),
-            initializer=_init_regrid_worker,
-            initargs=(
-                str(source_path),
-                str(target_grid_path),
-                [channel.removesuffix("_gcm") for channel in config.data["input_channels"]],
-                preload_source,
-                methods,
-            ),
-        )
-        with pool, Dataset(destination, "a") as result:
-            output_variables = {
-                channel.removesuffix("_era5"): result.createVariable(
-                    channel.removesuffix("_era5"),
-                    "f4",
-                    (time_name, target_lat, target_lon),
-                    zlib=True,
-                    complevel=4,
-                    chunksizes=(
-                        min(time_chunk_size, ds.sizes[time_name]),
-                        target_grid.sizes[target_lat],
-                        target_grid.sizes[target_lon],
-                    ),
+        if coarse_input:
+            if list(norm.get("input_grid", [])) != [ds.sizes[source_lat], ds.sizes[source_lon]]:
+                raise ValueError(
+                    f"source grid {ds.sizes[source_lat]}x{ds.sizes[source_lon]} does not match "
+                    f"normalization input_grid {norm.get('input_grid')}"
                 )
-                for channel in config.data["target_channels"]
-            }
-            chunk_iterator = iter(chunks)
-            pending = deque()
-            for _ in range(prefetch_chunks):
-                queued_slice = next(chunk_iterator, None)
-                if queued_slice is None:
-                    break
-                pending.append(
-                    (
-                        queued_slice,
-                        _submit_regrid_chunk(
-                            pool, config.data["input_channels"], time_name, queued_slice
-                        ),
+            with Dataset(destination, "a") as result:
+                output_variables = _create_output_variables(
+                    result, config, time_name, target_lat, target_lon,
+                    target_grid, time_chunk_size, ds.sizes[time_name],
+                )
+                for time_slice in _time_chunks(ds.sizes[time_name], time_chunk_size):
+                    x = np.stack(
+                        [
+                            ds[channel.removesuffix("_gcm")]
+                            .isel({time_name: time_slice})
+                            .transpose(time_name, source_lat, source_lon)
+                            .values.astype("float32")
+                            for channel in config.data["input_channels"]
+                        ],
+                        axis=1,
                     )
+                    x = _standardize_input_chunk(x, norm, fill_values, means, stds)
+                    prediction = _predict_in_batches(model, x, batch_size, device)
+                    prediction = to_physical_targets(prediction, norm)
+                    _write_physical_prediction(prediction, output_variables, config, time_slice)
+                    if progress_bar is not None:
+                        progress_bar.update(time_slice.stop)
+        else:
+            chunks = list(_time_chunks(ds.sizes[time_name], time_chunk_size))
+            cpu_workers = _cpu_workers(config)
+            prefetch_chunks = _prefetch_chunks(config)
+            preload_source = bool(config.inference.get("preload_source", True))
+            pool = ProcessPoolExecutor(
+                max_workers=cpu_workers,
+                mp_context=get_context("spawn"),
+                initializer=_init_regrid_worker,
+                initargs=(
+                    str(source_path),
+                    str(target_grid_path),
+                    [channel.removesuffix("_gcm") for channel in config.data["input_channels"]],
+                    preload_source,
+                    methods,
+                ),
+            )
+            with pool, Dataset(destination, "a") as result:
+                output_variables = _create_output_variables(
+                    result, config, time_name, target_lat, target_lon,
+                    target_grid, time_chunk_size, ds.sizes[time_name],
                 )
-            while pending:
-                time_slice, futures = pending.popleft()
-                x = _collect_regrid_chunk(
-                    futures,
-                    time_slice,
-                    len(config.data["input_channels"]),
-                    target_grid.sizes[target_lat],
-                    target_grid.sizes[target_lon],
-                    fill_values,
-                )
-                next_slice = next(chunk_iterator, None)
-                if next_slice is not None:
+                chunk_iterator = iter(chunks)
+                pending = deque()
+                for _ in range(prefetch_chunks):
+                    queued_slice = next(chunk_iterator, None)
+                    if queued_slice is None:
+                        break
                     pending.append(
                         (
-                            next_slice,
+                            queued_slice,
                             _submit_regrid_chunk(
-                                pool, config.data["input_channels"], time_name, next_slice
+                                pool, config.data["input_channels"], time_name, queued_slice
                             ),
                         )
                     )
-                if norm.get("log1p_input_applied"):
-                    pr_index = int(norm["pr_index"])
-                    x[:, pr_index] = np.log1p(np.maximum(x[:, pr_index], 0))
-                x -= means
-                x /= stds
-                prediction = _predict_in_batches(model, x, batch_size, device)
-                prediction = to_physical_targets(prediction, norm)
-                for index, channel in enumerate(config.data["target_channels"]):
-                    variable = channel.removesuffix("_era5")
-                    if variable == "hurs":
-                        prediction[:, index] = np.clip(prediction[:, index], 0, 100)
-                    elif variable == "pr":
-                        prediction[:, index] = np.maximum(prediction[:, index], 0)
-                    output_variables[variable][time_slice, :, :] = prediction[:, index]
-                if progress_bar is not None:
-                    progress_bar.update(time_slice.stop)
-    mark_success(
-        output,
-        {
-            "file": str(destination),
-            "version": output.name,
-            "created_at": created_at.isoformat(),
-            "scenario": config.scenario,
-            "source": str(source_path),
-            "target_grid": str(target_grid_path),
-            "checkpoint": str(checkpoint_path),
-            "device": str(device),
-            "batch_size": batch_size,
-            "time_chunk_size": time_chunk_size,
-            "cpu_workers": cpu_workers,
-            "prefetch_chunks": prefetch_chunks,
-            "preload_source": preload_source,
-            "regridding": methods,
-            "precipitation_inverse_transform": "expm1_clipped_at_zero",
-        },
-    )
+                while pending:
+                    time_slice, futures = pending.popleft()
+                    x = _collect_regrid_chunk(
+                        futures,
+                        time_slice,
+                        len(config.data["input_channels"]),
+                        target_grid.sizes[target_lat],
+                        target_grid.sizes[target_lon],
+                        fill_values,
+                    )
+                    next_slice = next(chunk_iterator, None)
+                    if next_slice is not None:
+                        pending.append(
+                            (
+                                next_slice,
+                                _submit_regrid_chunk(
+                                    pool, config.data["input_channels"], time_name, next_slice
+                                ),
+                            )
+                        )
+                    x = _standardize_input_chunk(x, norm, fill_values, means, stds)
+                    prediction = _predict_in_batches(model, x, batch_size, device)
+                    prediction = to_physical_targets(prediction, norm)
+                    _write_physical_prediction(prediction, output_variables, config, time_slice)
+                    if progress_bar is not None:
+                        progress_bar.update(time_slice.stop)
+    metadata = {
+        "file": str(destination),
+        "version": output.name,
+        "created_at": created_at.isoformat(),
+        "scenario": config.scenario,
+        "source": str(source_path),
+        "target_grid": str(target_grid_path),
+        "checkpoint": str(checkpoint_path),
+        "device": str(device),
+        "batch_size": batch_size,
+        "time_chunk_size": time_chunk_size,
+        "regridding": "none" if coarse_input else methods,
+        "regrid_methods": methods,
+        "model_input_grid": norm.get("input_grid"),
+        "precipitation_inverse_transform": "expm1_clipped_at_zero",
+    }
+    if not coarse_input:
+        metadata.update(
+            {"cpu_workers": cpu_workers, "prefetch_chunks": prefetch_chunks, "preload_source": preload_source}
+        )
+    mark_success(output, metadata)
     return destination
