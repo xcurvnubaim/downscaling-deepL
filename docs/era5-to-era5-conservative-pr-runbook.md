@@ -104,10 +104,14 @@ Expected: `8 passed`.
 ## 3. Run preprocessing, training and evaluation
 
 ```bash
-PYTHONPATH=src truss-downscale run \
+PYTHONPATH=src python -m truss_downscaling.cli run \
   --config configs/era5-to-era5-conservative-pr.yaml \
   --force --restart
 ```
+
+The module form works without installing the console script. If the package was
+installed with `pip install -e '.[data,tracking,plots]'`, the equivalent
+`truss-downscale run ...` command is also available.
 
 `--force` rebuilds preprocessing; `--restart` starts from fresh weights. Omit
 `--restart` only when intentionally resuming an interrupted run of this same ID.
@@ -159,14 +163,14 @@ inference configs do not need a regridding block.
 ERA5 reconstruction arm:
 
 ```bash
-PYTHONPATH=src truss-downscale infer \
+PYTHONPATH=src python -m truss_downscaling.cli infer \
   --config configs/inference.era5-to-era5-conservative-pr.yaml
 ```
 
 SSP2-4.5 `r1` transfer arm:
 
 ```bash
-PYTHONPATH=src truss-downscale infer \
+PYTHONPATH=src python -m truss_downscaling.cli infer \
   --config configs/inference.ssp-to-era5-conservative-pr.yaml
 ```
 
@@ -188,3 +192,12 @@ result; do not tune on the test window.
 
 This run does not reopen the canonical `pr` fitness gate. Promotion still requires
 the L1-L4 evidence in `Precipitation Accuracy Recovery - Plan`.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `truss-downscale: command not found` | Use `PYTHONPATH=src python -m truss_downscaling.cli ...`, or install the package editable with `python -m pip install -e '.[data,tracking,plots]'` |
+| `No module named 'xesmf'` | Run inside the `environment.yml`/`truss-xesmf` conda environment; the stock Python and Kaggle image do not ship ESMF |
+| `No module named 'wandb'` | Install the tracking extra: `python -m pip install -e '.[tracking]'` |
+| `FileNotFoundError` for `/data/...` | Edit the three `data.*_file` paths in the configs, or symlink the real files to those paths |
