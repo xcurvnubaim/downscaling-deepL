@@ -39,6 +39,21 @@ def test_methods_default_to_bilinear(tmp_path):
     }
 
 
+def test_regrid_none_disables_all_methods(tmp_path):
+    assert _regrid_methods(_config(tmp_path, "  regrid: none\n")) == {}
+
+
+def test_regrid_none_rejects_variable_overrides(tmp_path):
+    with pytest.raises(ValueError, match="cannot be combined"):
+        _regrid_methods(_config(tmp_path, "  regrid: none\n  regridding_by_variable: {pr: conservative}\n"))
+
+
+def test_regrid_bilinear_alias_keeps_the_default(tmp_path):
+    assert _regrid_methods(_config(tmp_path, "  regrid: bilinear\n")) == {
+        "tasmax": "bilinear", "hurs": "bilinear", "pr": "bilinear"
+    }
+
+
 def test_methods_can_be_set_globally(tmp_path):
     methods = _regrid_methods(_config(tmp_path, "  regridding: conservative\n"))
     assert set(methods.values()) == {"conservative"}

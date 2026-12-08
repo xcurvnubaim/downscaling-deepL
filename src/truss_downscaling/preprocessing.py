@@ -41,13 +41,37 @@ def _coord_name(ds: xr.Dataset, candidates: tuple[str, ...]) -> str:
 REGRID_METHODS = ("bilinear", "conservative", "conservative_normed", "nearest_s2d", "patch")
 
 
+def _regrid_disabled(config: Config) -> bool:
+    """Return True when preprocessing must keep the raw coarse input.
+
+    ``preprocessing.regrid: none`` is the P3 coarse-input contract. The older
+    ``preprocessing.regrid: bilinear`` spelling remains accepted and is
+    equivalent to the default ``preprocessing.regridding: bilinear``.
+    """
+    setting = config.raw.get("preprocessing") or {}
+    method = setting.get("regrid")
+    if method is None:
+        return False
+    if method not in ("bilinear", "none"):
+        raise ValueError(f"preprocessing.regrid must be 'bilinear' or 'none', got {method!r}")
+    if method == "none" and setting.get("regridding_by_variable"):
+        raise ValueError(
+            "preprocessing.regrid: none cannot be combined with "
+            "preprocessing.regridding_by_variable"
+        )
+    return method == "none"
+
+
 def _regrid_methods(config: Config) -> dict[str, str]:
     """One xESMF method per input channel, read straight from the config.
 
     ``preprocessing.regridding`` is the default; ``preprocessing.regridding_by_variable``
     overrides single variables, e.g. ``pr: conservative``. Absent -> bilinear,
-    which is the historical behaviour.
+    which is the historical behaviour. ``preprocessing.regrid: none`` disables
+    regridding entirely and returns an empty mapping.
     """
+    if _regrid_disabled(config):
+        return {}
     setting = config.raw.get("preprocessing") or {}
     default = setting.get("regridding", "bilinear")
     overrides = setting.get("regridding_by_variable") or {}
@@ -73,13 +97,16 @@ def _regrid_methods(config: Config) -> dict[str, str]:
 def _load_pair(config: Config) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     channels = config.data["input_channels"]
     targets = config.data["target_channels"]
+    disabled = _regrid_disabled(config)
     methods = _regrid_methods(config)
-    try:
-        import xesmf as xe
-    except ImportError as error:
-        raise RuntimeError(
-            "preprocessing requires xESMF regridding; install the data extra"
-        ) from error
+    if not disabled:
+        try:
+            import xesmf as xe
+        except ImportError as error:
+            raise RuntimeError(
+                "preprocessing requires xESMF regridding; install the data extra "
+                "or set preprocessing.regrid to 'none' for a model that upsamples internally"
+            ) from error
 
     with xr.open_dataset(_file(config, "gcm_file")) as gcm, xr.open_dataset(_file(config, "era5_file")) as era5:
         lat = _coord_name(era5, ("lat", "latitude"))
@@ -107,10 +134,13 @@ def _load_pair(config: Config) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
             source = channel.removesuffix("_gcm")
             if source not in gcm:
                 raise ValueError(f"missing GCM variable {source}")
-            method = methods[source]
-            if method not in regridders:
-                regridders[method] = xe.Regridder(gcm, era5, method=method, periodic=False)
-            mapped = regridders[method](gcm[source])
+            if disabled:
+                mapped = gcm[source]
+            else:
+                method = methods[source]
+                if method not in regridders:
+                    regridders[method] = xe.Regridder(gcm, era5, method=method, periodic=False)
+                mapped = regridders[method](gcm[source])
             mapped = mapped.sel({gcm_time: common}) if gcm_time in mapped.dims else mapped
             x_values.append(mapped.values.astype("float32"))
         for channel in targets:
@@ -121,14 +151,20 @@ def _load_pair(config: Config) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
             y_values.append(values)
     x = np.stack(x_values, axis=1)
     y = np.stack(y_values, axis=1)
-    if x.shape != y.shape:
-        raise ValueError(f"input and target shapes differ after alignment: {x.shape} vs {y.shape}")
+    if x.shape[0] != y.shape[0] or x.shape[1] != y.shape[1]:
+        raise ValueError(
+            f"input and target samples differ after alignment: {x.shape} vs {y.shape}"
+        )
+    if not disabled and x.shape != y.shape:
+        raise ValueError(f"input and target shapes differ after regridding: {x.shape} vs {y.shape}")
     return x, y, {
         "dates": [str(v)[:10] for v in common],
         "lat": era5[lat].values.tolist(),
         "lon": era5[lon].values.tolist(),
-        "regridding": methods,
+        "regridding": "none" if disabled else methods,
         "regrid_methods": methods,
+        "input_grid": [int(x.shape[-2]), int(x.shape[-1])],
+        "target_grid": [int(y.shape[-2]), int(y.shape[-1])],
     }
 
 
@@ -194,11 +230,23 @@ def run_preprocess(config: Config, force: bool = False) -> Path:
         "edge_fill_values": x_mean.reshape(-1).tolist(),
         "target_edge_fill_values": y_mean.reshape(-1).tolist(),
         "nan_fill_policy": "training_split_channel_mean",
+        "regridding": metadata.get("regridding", "xesmf_bilinear"),
         "regrid_methods": metadata.get("regrid_methods", {}),
+        "input_grid": metadata.get("input_grid", [int(x.shape[-2]), int(x.shape[-1])]),
+        "target_grid": metadata.get("target_grid", [int(y.shape[-2]), int(y.shape[-1])]),
     }
     save_json(norm, stage / "normalization.json")
-    metadata.update({"shape": list(x.shape), "config": config.raw, "normalization": norm})
+    metadata.update(
+        {
+            "shape": {"x": list(x.shape), "y": list(y.shape)},
+            "config": config.raw,
+            "normalization": norm,
+        }
+    )
     save_json(metadata, stage / "metadata.json")
     fingerprint = hashlib.sha256(json.dumps(metadata, sort_keys=True, default=str).encode()).hexdigest()
-    mark_success(stage, {"fingerprint": fingerprint, "shape": list(x.shape)})
+    mark_success(
+        stage,
+        {"fingerprint": fingerprint, "shape": {"x": list(x.shape), "y": list(y.shape)}},
+    )
     return stage

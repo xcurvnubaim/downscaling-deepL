@@ -1,0 +1,57 @@
+# EXPERIMENTAL - NOT AN APPROVED CONTRACT
+#
+# This trains ERA5 -> ERA5 (ERA5 on the SSP 36x27 grid as input, native ERA5 as
+# target). The canonical register currently states:
+#   "ERA5 is not remapped to the UKESM1 grid for model training"
+# so using this config requires an explicit [[TRUSS - Current Clarification]]
+# update first. Its only scientific use is measuring the reconstruction ceiling
+# of the architecture (how much fine-scale skill is texture vs bias correction).
+# It cannot be used to downscale SSP: an ERA5-trained model never sees the
+# GCM->ERA5 offset.
+run:
+  id: era5-to-era5
+  output_root: runs
+  seed: 42
+scenario:
+  mode: development
+  climate_scenario: era5
+  member: era5grid
+data:
+  gcm_file: /data/ERA5_daily_tasmax_hurs_pr_heatindex_sspgrid_036x27_SEA_2015_2025.nc
+  era5_file: /data/ERA5_daily_tasmax_hurs_pr_heatindex_native_025deg_SEA_2015_2025.nc
+  input_channels: [tasmax_gcm, hurs_gcm, pr_gcm]
+  target_channels: [tasmax_era5, hurs_era5, pr_era5]
+periods:
+  train: [2015-01-01, 2022-12-31]
+  validation: [2023-01-01, 2023-12-31]
+  test: [2024-01-01, 2025-12-31]
+preprocessing:
+  precipitation_transform: log1p
+model:
+  class_path: truss_downscaling.models.residual_unet.ResidualUNet
+  parameters:
+    in_channels: 3
+    out_channels: 3
+    depth: 4
+    base_width: 64
+training:
+  epochs: 100
+  batch_size_per_device: 16
+  num_workers: 2
+  multi_gpu: true
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  ssim_alpha: 0.84
+  device: auto
+tracking:
+  enabled: false
+  project: truss-downscaling
+  run_name: era5-to-era5
+  log_every_n_steps: 10
+  artifacts:
+    enabled: true
+    type: model
+    aliases: [latest, best]
+evaluation:
+  generate_plots: true
+  map_channel: tasmax_era5
