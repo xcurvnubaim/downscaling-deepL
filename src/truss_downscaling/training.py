@@ -47,6 +47,18 @@ class GlobalSSIML1(nn.Module):
         return self.alpha * (1 - ssim) + (1 - self.alpha) * l1
 
 
+class L2Loss(nn.Module):
+    """Mean squared error in the preprocessed target space.
+
+    Precipitation is already ``log1p`` transformed by preprocessing, so this is
+    L2 on physical temperature/humidity after standardization and L2 on
+    ``log1p(pr)`` for the precipitation channel.
+    """
+
+    def forward(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.mse_loss(prediction, target, reduction="mean")
+
+
 class ArrayDataset(Dataset):
     def __init__(self, stage: Path, indices: np.ndarray) -> None:
         self.x = np.load(stage / "X.npy", mmap_mode="r")
@@ -129,6 +141,20 @@ def _model(config: Config, device: torch.device) -> nn.Module:
     return config.model_class()(**config.model.get("parameters", {})).to(device)
 
 
+def _criterion(config: Config) -> nn.Module:
+    """Resolve the training loss from the frozen config.
+
+    The default preserves the historical SSIM+L1 objective. ``loss: l2`` selects
+    mean squared error in the preprocessed space, including ``log1p(pr)``.
+    """
+    name = str(config.training.get("loss", "global_ssim_l1")).lower()
+    if name in ("global_ssim_l1", "ssim_l1", "default"):
+        return GlobalSSIML1(float(config.training.get("ssim_alpha", 0.84)))
+    if name in ("l2", "mse"):
+        return L2Loss()
+    raise ValueError(f"unsupported training.loss {name!r}; choose 'global_ssim_l1' or 'l2'")
+
+
 def _raw_model(model: nn.Module) -> nn.Module:
     return model.module if isinstance(model, nn.DataParallel) else model
 
@@ -207,10 +233,12 @@ def _maybe_start_wandb(
             "epochs": int(config.training.get("epochs", 300)),
             "lr": float(config.training.get("learning_rate", 1e-3)),
             "weight_decay": float(config.training.get("weight_decay", 1e-4)),
-            "ssim_alpha": float(config.training.get("ssim_alpha", 0.84)),
+            "loss": config.training.get("loss", "global_ssim_l1"),
             **config.model.get("parameters", {}),
             "channels": list(config.data["input_channels"]),
         }
+        if run_config["loss"] in ("global_ssim_l1", "ssim_l1", "default"):
+            run_config["ssim_alpha"] = float(config.training.get("ssim_alpha", 0.84))
         kwargs = {
             "project": tracking.get("project", "truss-downscaling"),
             "name": tracking.get("run_name", config.run.get("id")),
@@ -302,7 +330,7 @@ def run_train(config: Config, force: bool = False, restart: bool = False) -> Pat
     )
     epochs = int(config.training.get("epochs", 300))
     scheduler = CosineAnnealingLR(optimizer, T_max=epochs)
-    criterion = GlobalSSIML1(float(config.training.get("ssim_alpha", 0.84)))
+    criterion = _criterion(config)
     norm_stats = json.loads((stage / "normalization.json").read_text(encoding="utf-8"))
     validate_norm_stats(norm_stats)
 

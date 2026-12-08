@@ -119,6 +119,11 @@ targets. Enable `tracking.enabled` to send live batch loss, epoch metrics,
 timing, throughput, and execution metadata to Weights & Biases. CSV artifacts
 and a timestamped `training.log` are always written locally.
 
+The default loss remains `GlobalSSIML1(alpha=0.84)`. Set `training.loss: l2` to
+use mean squared error in the preprocessed target space; because precipitation
+is already `log1p` transformed, this is L2 on `log1p(pr)` rather than raw mm/day.
+See `configs/era5-to-era5-conservative-pr-l2.yaml` for the frozen ablation.
+
 Configure tracking and completed-run checkpoint publishing with:
 
 ```yaml
